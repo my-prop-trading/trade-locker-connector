@@ -1,5 +1,4 @@
 use chrono::{DateTime, Utc};
-use my_socket_io_client::SocketIoSubscribeEventModel;
 use serde_derive::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,13 +35,18 @@ pub enum BrandSocketEventDeserializeErr {
     Serde(serde_json::Error),
 }
 
-impl SocketIoSubscribeEventModel for BrandSocketEventDeserialized {
-    const NAME_SPACE: &'static str = "/brand-socket";
-
-    const EVENT_NAME: &'static str = "stream";
-
-    fn deserialize(payload: &str) -> Self {
-        let type_model: StreamTypeModel = serde_json::from_str(payload).unwrap();
+impl BrandSocketEventDeserialized {
+    /// Parses one payload of the Socket.IO `stream` event.
+    pub fn deserialize(payload: &str) -> Self {
+        let type_model: StreamTypeModel = match serde_json::from_str(payload) {
+            Ok(type_model) => type_model,
+            Err(err) => {
+                return BrandSocketEventDeserialized {
+                    result: Err(BrandSocketEventDeserializeErr::Serde(err)),
+                    payload: payload.to_string(),
+                }
+            }
+        };
 
         let result = match type_model.r#type.as_str() {
             id if id == AccountStatusMessage::get_message_type() => {

@@ -1,23 +1,28 @@
 [package]
 name = "trade-locker-connector"
-version = "0.6.17"
+version = "0.6.18"
 edition = "2021"
 authors = ["gorin <mxmgorin@gmail.com>"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
-#my-socket-io-client = { path = "my-socket-io-client" }
-my-socket-io-client = { git = "https://github.com/MyJetTools/my-socket-io-client.git", tag = "0.1.2" }
 rust-extensions = { tag = "0.1.5", git = "https://github.com/MyJetTools/rust-extensions.git" }
 flurl = { git = "https://github.com/MyJetTools/fl-url.git", rev = "d835b8c287302952550b604aeb1f122ac6e3a63b" }
 
+# Brand Socket transport: Socket.IO v4 framing over a plain WebSocket (AGENTS.md section 10 of
+# TradeLocker/brand-socket-api-docs), so the reconnect policy and timeouts are ours.
+tokio-tungstenite = "0.29"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
 http = "*"
 serde = { version = "*", features = ["derive"] }
-serde_json = "*"
+serde_json = { version = "*", features = ["raw_value"] }
 serde_derive = "*"
 tokio = { version = "1", features = ["full"] }
 async-trait = "*"
-futures-util = { version = "*", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 error-chain = { version = "0.12.4", default-features = false }
 serde_qs = "*"
 chrono = { version = "*", features = ["serde"] }
