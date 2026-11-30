@@ -1,27 +1,50 @@
+use super::connection_policy::{BrandSocketStopReason, ConnectionStatus};
 use super::models::*;
-use my_socket_io_client::{SocketIoCallbacks, SocketIoConnection, SocketIoEventSubscriberCallback};
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use rust_extensions::Logger;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicI64};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 #[async_trait::async_trait]
 pub trait BrandSocketApiEventHandler {
     /// `payload` is the raw frame the event was parsed from, fields the model drops included.
     async fn on_event(&self, event: BrandSocketEvent, payload: &str);
+    /// The server accepted the handshake (`connection` with code `connected`); a snapshot follows.
     async fn on_connected(&self);
+    /// A connection that was accepted has closed. The client reconnects on its own unless
+    /// [`super::api_client::BrandSocketApiClient::get_stop_reason`] says it stopped.
     async fn on_disconnected(&self);
+    /// Every status of the Socket.IO `connection` event: handshake result, `shutdown`,
+    /// `disconnected`, errors.
+    async fn on_connection_status(&self, _status: &ConnectionStatus) {}
+}
+
+/// Work for the handler, delivered in the order the socket produced it.
+pub(crate) enum Dispatch {
+    Connected { session: u64 },
+    Status(ConnectionStatus),
+    Stream {
+        session: u64,
+        event: BrandSocketEventDeserialized,
+    },
+    Disconnected,
 }
 
 pub struct BrandSocketApiInner {
     handler: Arc<dyn BrandSocketApiEventHandler + Send + Sync + 'static>,
-    connection: RwLock<Option<Arc<SocketIoConnection>>>,
     logger: Arc<dyn Logger + Send + Sync + 'static>,
+    /// The current connection was accepted by the server and has not closed.
+    connected: AtomicBool,
+    /// Incremented on every connection attempt, so a `SyncEnd` of an old connection still queued
+    /// for the handler cannot mark the new one as synced.
+    session: AtomicU64,
+    /// The handler has processed the snapshot of the current connection up to `SyncEnd`.
     sync_ended: AtomicBool,
     last_event_timestamp: AtomicI64,
+    stop_reason: Mutex<Option<BrandSocketStopReason>>,
 }
 
 impl BrandSocketApiInner {
@@ -31,38 +54,36 @@ impl BrandSocketApiInner {
     ) -> Self {
         Self {
             handler,
-            connection: Default::default(),
             logger,
+            connected: AtomicBool::new(false),
+            session: AtomicU64::new(0),
             sync_ended: AtomicBool::new(false),
             last_event_timestamp: Default::default(),
+            stop_reason: Mutex::new(None),
         }
     }
 
-    pub async fn is_connected(&self) -> bool {
-        self.connection.read().await.is_some()
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Relaxed)
     }
 
     pub async fn wait_until_sync_ended(&self, timeout: Duration) -> Result<(), String> {
         let instant = Instant::now();
 
         loop {
-            if self.is_connected().await && self.sync_ended.load(Relaxed) {
+            if self.is_connected() && self.sync_ended.load(Relaxed) {
                 return Ok(());
             }
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(reason) = self.get_stop_reason() {
+                return Err(format!("Stopped: {reason}"));
+            }
 
             if instant.elapsed() > timeout {
                 return Err(format!("Timeout {:?}", timeout));
             }
-        }
-    }
 
-    pub async fn disconnect(&self) {
-        let connection = self.connection.write().await.take();
-
-        if let Some(connection) = connection {
-            connection.disconnect().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -75,65 +96,87 @@ impl BrandSocketApiInner {
             Some(DateTimeAsMicroseconds::from(last_event_timestamp))
         }
     }
-}
 
-#[async_trait::async_trait]
-impl SocketIoCallbacks for BrandSocketApiInner {
-    async fn on_connect(&self, connection: Arc<SocketIoConnection>) {
-        let prev_connection = self.connection.write().await.replace(connection);
-
-        if let Some(prev_connection) = prev_connection {
-            prev_connection.disconnect().await;
-        }
-
-        self.handler.on_connected().await;
+    pub fn get_stop_reason(&self) -> Option<BrandSocketStopReason> {
+        self.stop_reason
+            .lock()
+            .expect("impossible: critical section is short")
+            .clone()
     }
 
-    async fn on_disconnect(&self, _connection: Arc<SocketIoConnection>) {
-        _ = self.connection.write().await.take();
-        self.handler.on_disconnected().await;
+    pub(crate) fn set_stop_reason(&self, reason: BrandSocketStopReason) {
+        self.stop_reason
+            .lock()
+            .expect("impossible: critical section is short")
+            .get_or_insert(reason);
     }
-}
 
-#[async_trait::async_trait]
-impl SocketIoEventSubscriberCallback<BrandSocketEventDeserialized, ()> for BrandSocketApiInner {
-    async fn on_event(&self, event: BrandSocketEventDeserialized) -> () {
+    pub(crate) fn logger(&self) -> &Arc<dyn Logger + Send + Sync + 'static> {
+        &self.logger
+    }
+
+    /// A new connection attempt starts: its snapshot has not arrived yet.
+    pub(crate) fn start_session(&self) -> u64 {
+        self.sync_ended.store(false, Relaxed);
+        self.session.fetch_add(1, Relaxed) + 1
+    }
+
+    pub(crate) fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Relaxed);
+    }
+
+    pub(crate) fn touch_last_event(&self) {
         self.last_event_timestamp
             .store(DateTimeAsMicroseconds::now().unix_microseconds, Relaxed);
+    }
 
-        let event_payload = event.payload;
+    /// Runs the handler for queued work until the client stops and the queue drains.
+    pub(crate) async fn dispatch_loop(self: Arc<Self>, mut receiver: UnboundedReceiver<Dispatch>) {
+        while let Some(dispatch) = receiver.recv().await {
+            match dispatch {
+                Dispatch::Connected { session } => {
+                    if self.is_current(session) {
+                        self.handler.on_connected().await;
+                    }
+                }
+                Dispatch::Status(status) => self.handler.on_connection_status(&status).await,
+                Dispatch::Stream { session, event } => self.on_stream(session, event).await,
+                Dispatch::Disconnected => self.handler.on_disconnected().await,
+            }
+        }
+    }
+
+    fn is_current(&self, session: u64) -> bool {
+        self.session.load(Relaxed) == session
+    }
+
+    async fn on_stream(&self, session: u64, event: BrandSocketEventDeserialized) {
+        let payload = event.payload;
 
         match event.result {
             Ok(event) => {
-                match &event {
-                    BrandSocketEvent::AccountStatus(_) => {}
-                    BrandSocketEvent::Property(message) => {
-                        if message.name == "SyncEnd" {
-                            self.sync_ended.store(true, Relaxed);
-                        }
-                    }
-                    BrandSocketEvent::Position(_) => {}
-                    BrandSocketEvent::ClosePosition(_) => {}
-                    BrandSocketEvent::OpenOrder(_) => {}
-                    BrandSocketEvent::ConnectionError(_) => {}
-                };
+                let is_sync_end = matches!(
+                    &event,
+                    BrandSocketEvent::Property(message) if message.name == "SyncEnd"
+                );
 
-                self.handler.on_event(event, &event_payload).await;
+                self.handler.on_event(event, &payload).await;
+
+                // After the handler, so `wait_until_sync_ended` means the snapshot is processed.
+                if is_sync_end && self.is_current(session) {
+                    self.sync_ended.store(true, Relaxed);
+                }
             }
-            Err(err) => match err {
-                BrandSocketEventDeserializeErr::NotSupported(err) => self.logger.write_error(
-                    "BrandSocketApiInner.on_event".to_string(),
-                    format!("Not supported event: {}", err),
-                    None,
-                ),
-                BrandSocketEventDeserializeErr::Serde(err) => self.logger.write_error(
-                    "BrandSocketApiInner.on_event".to_string(),
-                    format!("Failed to deserialize: {}. Payload: {}", err, event_payload),
-                    None,
-                ),
-            },
+            Err(BrandSocketEventDeserializeErr::NotSupported(err)) => self.logger.write_warning(
+                "BrandSocketApiInner.on_stream".to_string(),
+                format!("Not supported event: {}", err),
+                None,
+            ),
+            Err(BrandSocketEventDeserializeErr::Serde(err)) => self.logger.write_error(
+                "BrandSocketApiInner.on_stream".to_string(),
+                format!("Failed to deserialize: {}. Payload: {}", err, payload),
+                None,
+            ),
         }
-
-        ()
     }
 }
