@@ -229,13 +229,90 @@ pub struct OpenOrderMessage {
     /// Allowed values: "BUY""SELL"
     pub side: String,
     pub price: Option<String>,
-    /// Allowed values: "PENDING""EXECUTED""CANCELLED
+    /// `STATUS_NEW`, `STATUS_FILLED`, `STATUS_PENDING_CANCEL`, ...; an open set. Absent on some
+    /// updates (e.g. a moved stop loss). Canceled and refused orders are not streamed.
     pub status: Option<String>,
+    /// `MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT`, `TRAILING_STOP`, `MANUAL`; an open set.
+    #[serde(rename = "orderType")]
+    pub order_type: Option<String>,
+    /// Time in force: `DAY`, `GTC`, `IOC`, `GTD`, `FOK`.
+    pub tif: Option<String>,
+    #[serde(rename = "filledAmount")]
+    pub filled_amount: Option<String>,
+    #[serde(rename = "averageFilledPrice")]
+    pub average_filled_price: Option<String>,
+    /// Trigger price of stop and stop-limit orders.
+    #[serde(rename = "stopPrice")]
+    pub stop_price: Option<String>,
+    /// Trailing stop offset, `0` when not used.
+    #[serde(rename = "trStopOffset")]
+    pub trailing_stop_offset: Option<String>,
+    /// The position the order belongs to: set on a stop loss or take profit order, and on an
+    /// entry order once it filled; absent on a pending entry order.
+    #[serde(rename = "positionId")]
+    pub position_id: Option<String>,
+    /// `false` marks a fill.
+    #[serde(rename = "isOpen")]
+    pub is_open: Option<bool>,
+    #[serde(rename = "createdDateTime")]
+    pub created_date_time: Option<DateTime<Utc>>,
+    /// When the message was produced on the server: for an update of a stop loss or take profit
+    /// order, the time of the change.
+    #[serde(rename = "lastUpdate")]
+    pub last_update: Option<DateTime<Utc>>,
 }
 
 impl OpenOrderMessage {
     pub fn get_message_type() -> &'static str {
         "OpenOrder"
+    }
+}
+
+#[cfg(test)]
+mod open_order_tests {
+    use super::*;
+
+    fn parse(payload: &str) -> OpenOrderMessage {
+        match BrandSocketEventDeserialized::deserialize(payload).result {
+            Ok(BrandSocketEvent::OpenOrder(message)) => message,
+            _ => panic!("expected an OpenOrder"),
+        }
+    }
+
+    #[test]
+    fn stop_loss_order_of_a_position() {
+        let message = parse(
+            r#"{"type":"OpenOrder","accountId":"L#952698","orderId":"360287970193340428","instrument":"EURUSD","amount":"0.01","lotSize":"100000","side":"SELL","price":"1.08","status":"STATUS_NEW","orderType":"STOP","tif":"GTC","filledAmount":"0","averageFilledPrice":"0","trStopOffset":"0","positionId":"360287970190123522","isOpen":false,"createdDateTime":"2026-11-30T13:22:47.954Z","lastUpdate":"2026-11-30T13:22:47.957Z"}"#,
+        );
+
+        assert_eq!(message.order_type.as_deref(), Some("STOP"));
+        assert_eq!(message.position_id.as_deref(), Some("360287970190123522"));
+        assert_eq!(message.trailing_stop_offset.as_deref(), Some("0"));
+        assert_eq!(message.is_open, Some(false));
+        assert_eq!(
+            message.last_update.map(|time| time.timestamp_micros()),
+            Some(1_796_044_967_957_000)
+        );
+    }
+
+    #[test]
+    fn moved_stop_loss_has_no_status() {
+        let message = parse(
+            r#"{"type":"OpenOrder","accountId":"L#952698","orderId":"360287970193340428","instrument":"EURUSD","amount":"0.01","lotSize":"100000","side":"SELL","price":"1.079","orderType":"STOP","tif":"GTC","filledAmount":"0","averageFilledPrice":"0","trStopOffset":"0","positionId":"360287970190123522","isOpen":false,"createdDateTime":"2026-11-30T13:22:47.954Z","lastUpdate":"2026-11-30T13:24:00.726Z"}"#,
+        );
+
+        assert_eq!(message.status, None);
+        assert_eq!(message.price.as_deref(), Some("1.079"));
+    }
+
+    #[test]
+    fn pending_entry_order_without_position() {
+        let message = parse(
+            r#"{"type":"OpenOrder","accountId":"L#952698","orderId":"1","instrument":"EURUSD","amount":"0.01","lotSize":"100000","side":"BUY","price":"1.07","status":"STATUS_NEW","orderType":"LIMIT","tif":"GTC"}"#,
+        );
+
+        assert_eq!(message.position_id, None);
+        assert_eq!(message.last_update, None);
     }
 }
 

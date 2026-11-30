@@ -370,8 +370,6 @@ impl ConnectionLoop {
                     }
                     "connection" => match serde_json::from_str::<ConnectionStatus>(&payload) {
                         Ok(status) => {
-                            self.log_status(&status);
-
                             if status.is_connected() && !accepted {
                                 accepted = true;
                                 accepted_at = Instant::now();
@@ -404,19 +402,6 @@ impl ConnectionLoop {
         }
 
         end
-    }
-
-    fn log_status(&self, status: &ConnectionStatus) {
-        let msg = format!(
-            "Connection status: {} {} ({})",
-            status.status, status.code, status.message
-        );
-
-        if status.status == "ok" {
-            self.inner.logger().write_info(PROCESS.to_string(), msg, None);
-        } else {
-            self.inner.logger().write_warning(PROCESS.to_string(), msg, None);
-        }
     }
 }
 
