@@ -134,6 +134,7 @@ const SYNC_END: &str = r#"{"type":"Property","name":"SyncEnd"}"#;
 
 struct Config {
     url: String,
+    sync_timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -149,6 +150,9 @@ impl BrandSocketApiConfig for Config {
     }
     async fn get_user_agent(&self) -> String {
         "fake-server-test".to_string()
+    }
+    async fn get_sync_timeout(&self) -> Duration {
+        self.sync_timeout
     }
 }
 
@@ -196,11 +200,19 @@ impl rust_extensions::Logger for Silent {
 }
 
 fn client(server: &FakeServer) -> (BrandSocketApiClient, Arc<Recorder>) {
+    client_with_sync_timeout(server, Duration::from_secs(120))
+}
+
+fn client_with_sync_timeout(
+    server: &FakeServer,
+    sync_timeout: Duration,
+) -> (BrandSocketApiClient, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
     let client = BrandSocketApiClient::new(
         recorder.clone(),
         Arc::new(Config {
             url: server.url.clone(),
+            sync_timeout,
         }),
         Arc::new(Silent),
     );
@@ -338,4 +350,33 @@ async fn silent_socket_is_dropped_and_reconnected() {
 
     client.disconnect().await.unwrap();
     drop(first);
+}
+
+#[tokio::test]
+async fn missing_sync_end_reconnects() {
+    let mut server = FakeServer::start().await;
+    let (client, _) = client_with_sync_timeout(&server, Duration::from_millis(500));
+    client.connect().await.unwrap();
+
+    let (_, mut first) = server.next_connection().await;
+    first.accept(25_000, 20_000).await;
+
+    // A snapshot that never ends: statuses keep coming, SyncEnd does not.
+    let feeder = tokio::spawn(async move {
+        for _ in 0..30 {
+            first.stream(ACCOUNT_STATUS).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        first
+    });
+
+    let (_, mut second) = server.next_connection().await;
+    assert_eq!(client.get_stop_reason(), None);
+
+    second.accept(25_000, 20_000).await;
+    second.stream(SYNC_END).await;
+    client.wait_until_sync_ended(WAIT).await.unwrap();
+
+    client.disconnect().await.unwrap();
+    feeder.abort();
 }

@@ -36,6 +36,11 @@ pub trait BrandSocketApiConfig {
     async fn get_user_agent(&self) -> String {
         format!("trade-locker-connector/{}", env!("CARGO_PKG_VERSION"))
     }
+    /// How long an accepted connection may go without `SyncEnd` before it is dropped and
+    /// reconnected. The snapshot normally takes seconds.
+    async fn get_sync_timeout(&self) -> Duration {
+        Duration::from_secs(120)
+    }
 }
 
 /// Brand Socket client: one connection per brand API key and account type, reconnected by the
@@ -229,6 +234,7 @@ impl ConnectionLoop {
 
         let api_key = self.config.get_api_key().await;
         let user_agent = self.config.get_user_agent().await;
+        let sync_timeout = self.config.get_sync_timeout().await;
 
         let stream = tokio::select! {
             result = transport::connect(&address, &api_key, &user_agent) => result,
@@ -238,8 +244,8 @@ impl ConnectionLoop {
         };
 
         match stream {
-            Ok(BrandSocketStream::Tls(ws)) => self.run_session(ws, session).await,
-            Ok(BrandSocketStream::Plain(ws)) => self.run_session(ws, session).await,
+            Ok(BrandSocketStream::Tls(ws)) => self.run_session(ws, session, sync_timeout).await,
+            Ok(BrandSocketStream::Plain(ws)) => self.run_session(ws, session, sync_timeout).await,
             Err(err) => SessionEnd {
                 cause: err,
                 ..Default::default()
@@ -247,12 +253,18 @@ impl ConnectionLoop {
         }
     }
 
-    async fn run_session<S>(&mut self, mut ws: WebSocketStream<S>, session: u64) -> SessionEnd
+    async fn run_session<S>(
+        &mut self,
+        mut ws: WebSocketStream<S>,
+        session: u64,
+        sync_timeout: Duration,
+    ) -> SessionEnd
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut end = SessionEnd::default();
         let mut accepted = false;
+        let mut accepted_at = Instant::now();
         let started = Instant::now();
         // Until the Engine.IO open packet tells us the ping settings.
         let mut silence_timeout = HANDSHAKE_TIMEOUT;
@@ -260,6 +272,11 @@ impl ConnectionLoop {
         loop {
             if !accepted && started.elapsed() > HANDSHAKE_TIMEOUT {
                 end.cause = format!("no `connected` within {HANDSHAKE_TIMEOUT:?}");
+                break;
+            }
+
+            if accepted && !end.synced && accepted_at.elapsed() > sync_timeout {
+                end.cause = format!("no SyncEnd within {sync_timeout:?}");
                 break;
             }
 
@@ -357,6 +374,7 @@ impl ConnectionLoop {
 
                             if status.is_connected() && !accepted {
                                 accepted = true;
+                                accepted_at = Instant::now();
                                 self.inner.set_connected(true);
                                 let _ = self.dispatch.send(Dispatch::Connected { session });
                             }
