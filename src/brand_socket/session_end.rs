@@ -4,10 +4,9 @@ use std::time::Duration;
 
 /// What closed a connection attempt or session. The free-form cause goes to the log; this is the
 /// bounded set a metric can be labelled with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     /// The server address, TCP, TLS or the HTTP upgrade failed.
-    #[default]
     ConnectFailed,
     /// No `connection` status with code `connected` within the handshake timeout.
     HandshakeTimeout,
@@ -30,9 +29,28 @@ pub enum SessionEndReason {
     SendFailed,
     /// [`super::api_client::BrandSocketApiClient::disconnect`] was called.
     StopRequested,
+    /// A close path that did not set its reason: a bug in the connector, never expected.
+    Unknown,
 }
 
 impl SessionEndReason {
+    /// Every reason, e.g. to create zero-valued metric series up front.
+    pub const ALL: [SessionEndReason; 13] = [
+        SessionEndReason::ConnectFailed,
+        SessionEndReason::HandshakeTimeout,
+        SessionEndReason::SyncTimeout,
+        SessionEndReason::Silence,
+        SessionEndReason::StreamEnded,
+        SessionEndReason::WebSocketError,
+        SessionEndReason::WebSocketClosed,
+        SessionEndReason::EngineIoClosed,
+        SessionEndReason::NamespaceClosed,
+        SessionEndReason::NamespaceRefused,
+        SessionEndReason::SendFailed,
+        SessionEndReason::StopRequested,
+        SessionEndReason::Unknown,
+    ];
+
     /// Stable name for logs and metric labels.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -48,6 +66,7 @@ impl SessionEndReason {
             SessionEndReason::NamespaceRefused => "namespace_refused",
             SessionEndReason::SendFailed => "send_failed",
             SessionEndReason::StopRequested => "stop_requested",
+            SessionEndReason::Unknown => "unknown",
         }
     }
 }

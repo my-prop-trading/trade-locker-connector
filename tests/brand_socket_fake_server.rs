@@ -460,3 +460,30 @@ async fn unreachable_server_reports_a_failed_attempt() {
 
     client.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn server_silent_before_connected_is_a_handshake_timeout() {
+    let mut server = FakeServer::start().await;
+    let (client, recorder) = client(&server);
+    client.connect().await.unwrap();
+
+    // Engine.IO open with a 300 ms silence budget, then nothing: no namespace join, no `connected`.
+    let (_, mut session) = server.next_connection().await;
+    session
+        .send(r#"0{"sid":"sid-1","upgrades":[],"pingInterval":200,"pingTimeout":100}"#)
+        .await;
+
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::HandshakeTimeout);
+    assert_eq!(end.accepted_for, None);
+    assert!(recorder.log().is_empty());
+
+    client.disconnect().await.unwrap();
+}
+
+#[test]
+fn every_reason_has_its_own_label() {
+    let labels: std::collections::HashSet<_> =
+        SessionEndReason::ALL.iter().map(|reason| reason.as_str()).collect();
+    assert_eq!(labels.len(), SessionEndReason::ALL.len());
+}

@@ -152,8 +152,8 @@ struct SessionEnd {
     /// The snapshot arrived up to `SyncEnd`.
     synced: bool,
     stop_requested: bool,
-    /// What closed it, for metrics.
-    reason: SessionEndReason,
+    /// What closed it, for metrics; every close path sets it.
+    reason: Option<SessionEndReason>,
     /// What closed it, for the log.
     cause: String,
     /// From the accepted `connected` status to the close.
@@ -163,7 +163,7 @@ struct SessionEnd {
 impl SessionEnd {
     fn closed(reason: SessionEndReason, cause: String) -> Self {
         Self {
-            reason,
+            reason: Some(reason),
             cause,
             stop_requested: reason == SessionEndReason::StopRequested,
             ..Default::default()
@@ -171,14 +171,14 @@ impl SessionEnd {
     }
 
     fn close(&mut self, reason: SessionEndReason, cause: String) {
-        self.reason = reason;
+        self.reason = Some(reason);
         self.cause = cause;
         self.stop_requested = reason == SessionEndReason::StopRequested;
     }
 
     fn info(&self) -> SessionEndInfo {
         SessionEndInfo {
-            reason: self.reason,
+            reason: self.reason.unwrap_or(SessionEndReason::Unknown),
             synced: self.synced,
             accepted_for: self.accepted_for,
             last_status_code: self.last_status.as_ref().map(|status| status.code.clone()),
@@ -321,6 +321,14 @@ impl ConnectionLoop {
             };
 
             let message = match next {
+                Err(_) if !accepted => {
+                    // Silent before `connected`: the handshake did not complete.
+                    end.close(
+                        SessionEndReason::HandshakeTimeout,
+                        format!("no frame for {silence_timeout:?} before `connected`"),
+                    );
+                    break;
+                }
                 Err(_) => {
                     end.close(
                         SessionEndReason::Silence,
