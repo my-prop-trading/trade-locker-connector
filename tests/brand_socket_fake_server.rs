@@ -16,6 +16,7 @@ use trade_locker_connector::brand_socket::connection_policy::{
     BrandSocketStopReason, ConnectionStatus,
 };
 use trade_locker_connector::brand_socket::models::BrandSocketEvent;
+use trade_locker_connector::brand_socket::session_end::{SessionEndInfo, SessionEndReason};
 use trade_locker_connector::models::AccountType;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -159,11 +160,31 @@ impl BrandSocketApiConfig for Config {
 #[derive(Default)]
 struct Recorder {
     log: Mutex<Vec<String>>,
+    sync_ends: Mutex<Vec<Duration>>,
+    session_ends: Mutex<Vec<SessionEndInfo>>,
 }
 
 impl Recorder {
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+
+    fn sync_ends(&self) -> usize {
+        self.sync_ends.lock().unwrap().len()
+    }
+
+    /// Waits for the n-th (1-based) ended session; the handler runs on its own task.
+    async fn session_end(&self, n: usize) -> SessionEndInfo {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(end) = self.session_ends.lock().unwrap().get(n - 1) {
+                    return end.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("session did not end")
     }
 }
 
@@ -186,6 +207,12 @@ impl BrandSocketApiEventHandler for Recorder {
             .lock()
             .unwrap()
             .push(format!("status:{}", status.code));
+    }
+    async fn on_sync_ended(&self, after_accepted: Duration) {
+        self.sync_ends.lock().unwrap().push(after_accepted);
+    }
+    async fn on_session_ended(&self, end: &SessionEndInfo) {
+        self.session_ends.lock().unwrap().push(end.clone());
     }
 }
 
@@ -253,6 +280,13 @@ async fn snapshot_up_to_sync_end() {
     assert_eq!(session.recv_text().await, "41/brand-socket,");
     assert_eq!(client.get_stop_reason(), Some(BrandSocketStopReason::Requested));
     assert!(!client.is_connected().await);
+
+    assert_eq!(recorder.sync_ends(), 1);
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::StopRequested);
+    assert!(end.synced);
+    assert!(end.accepted_for.is_some());
+    assert_eq!(end.last_status_code.as_deref(), Some("connected"));
 }
 
 #[tokio::test]
@@ -284,6 +318,13 @@ async fn shutdown_reconnects_with_a_new_snapshot() {
     let log = recorder.log();
     assert_eq!(log.iter().filter(|entry| *entry == "connected").count(), 2);
     assert!(log.contains(&"disconnected".to_string()));
+
+    // A TradeLocker deploy: told apart from other closes by the last status.
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::NamespaceClosed);
+    assert!(end.synced);
+    assert_eq!(end.last_status_code.as_deref(), Some("shutdown"));
+    assert_eq!(recorder.sync_ends(), 2);
 
     client.disconnect().await.unwrap();
 }
@@ -336,7 +377,7 @@ async fn handshake_error_is_not_retried() {
 #[tokio::test]
 async fn silent_socket_is_dropped_and_reconnected() {
     let mut server = FakeServer::start().await;
-    let (client, _) = client(&server);
+    let (client, recorder) = client(&server);
     client.connect().await.unwrap();
 
     // Silence budget = pingInterval + pingTimeout = 300 ms.
@@ -348,6 +389,10 @@ async fn silent_socket_is_dropped_and_reconnected() {
     let (_, _second) = server.next_connection().await;
     assert_eq!(client.get_stop_reason(), None);
 
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::Silence);
+    assert!(end.synced);
+
     client.disconnect().await.unwrap();
     drop(first);
 }
@@ -355,7 +400,7 @@ async fn silent_socket_is_dropped_and_reconnected() {
 #[tokio::test]
 async fn missing_sync_end_reconnects() {
     let mut server = FakeServer::start().await;
-    let (client, _) = client_with_sync_timeout(&server, Duration::from_millis(500));
+    let (client, recorder) = client_with_sync_timeout(&server, Duration::from_millis(500));
     client.connect().await.unwrap();
 
     let (_, mut first) = server.next_connection().await;
@@ -373,10 +418,45 @@ async fn missing_sync_end_reconnects() {
     let (_, mut second) = server.next_connection().await;
     assert_eq!(client.get_stop_reason(), None);
 
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::SyncTimeout);
+    assert!(!end.synced);
+    assert!(end.accepted_for.is_some());
+    assert_eq!(recorder.sync_ends(), 0);
+
     second.accept(25_000, 20_000).await;
     second.stream(SYNC_END).await;
     client.wait_until_sync_ended(WAIT).await.unwrap();
 
     client.disconnect().await.unwrap();
     feeder.abort();
+}
+
+#[tokio::test]
+async fn unreachable_server_reports_a_failed_attempt() {
+    // A port nothing listens on.
+    let url = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let recorder = Arc::new(Recorder::default());
+    let client = BrandSocketApiClient::new(
+        recorder.clone(),
+        Arc::new(Config {
+            url,
+            sync_timeout: Duration::from_secs(120),
+        }),
+        Arc::new(Silent),
+    );
+    client.connect().await.unwrap();
+
+    let end = recorder.session_end(1).await;
+    assert_eq!(end.reason, SessionEndReason::ConnectFailed);
+    assert!(!end.synced);
+    assert_eq!(end.accepted_for, None);
+    assert_eq!(end.last_status_code, None);
+    // Never accepted, so no `on_disconnected`.
+    assert!(recorder.log().is_empty());
+
+    client.disconnect().await.unwrap();
 }
