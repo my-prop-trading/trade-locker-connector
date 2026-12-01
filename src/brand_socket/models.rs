@@ -251,14 +251,16 @@ pub struct OpenOrderMessage {
     /// entry order once it filled; absent on a pending entry order.
     #[serde(rename = "positionId")]
     pub position_id: Option<String>,
-    /// `false` marks a fill.
+    /// `true` for an order opening or adding to a position, `false` for one closing it: a
+    /// stop loss or take profit order of a position.
     #[serde(rename = "isOpen")]
     pub is_open: Option<bool>,
-    #[serde(rename = "createdDateTime")]
+    /// None when absent or not a valid time.
+    #[serde(rename = "createdDateTime", default, deserialize_with = "lenient_time")]
     pub created_date_time: Option<DateTime<Utc>>,
     /// When the message was produced on the server: for an update of a stop loss or take profit
-    /// order, the time of the change.
-    #[serde(rename = "lastUpdate")]
+    /// order, the time of the change. None when absent or not a valid time.
+    #[serde(rename = "lastUpdate", default, deserialize_with = "lenient_time")]
     pub last_update: Option<DateTime<Utc>>,
 }
 
@@ -266,6 +268,20 @@ impl OpenOrderMessage {
     pub fn get_message_type() -> &'static str {
         "OpenOrder"
     }
+}
+
+/// A time that does not parse is dropped instead of failing the whole message.
+fn lenient_time<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+
+    Ok(value
+        .as_ref()
+        .and_then(|value| value.as_str())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|time| time.with_timezone(&Utc)))
 }
 
 #[cfg(test)]
@@ -303,6 +319,17 @@ mod open_order_tests {
 
         assert_eq!(message.status, None);
         assert_eq!(message.price.as_deref(), Some("1.079"));
+    }
+
+    #[test]
+    fn invalid_time_is_dropped_not_the_message() {
+        let message = parse(
+            r#"{"type":"OpenOrder","accountId":"L#952698","orderId":"360287970193340428","instrument":"EURUSD","amount":"0.01","lotSize":"100000","side":"SELL","price":"1.079","orderType":"STOP","positionId":"360287970190123522","isOpen":false,"createdDateTime":"","lastUpdate":1796044967957}"#,
+        );
+
+        assert_eq!(message.price.as_deref(), Some("1.079"));
+        assert_eq!(message.created_date_time, None);
+        assert_eq!(message.last_update, None);
     }
 
     #[test]
