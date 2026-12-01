@@ -3,6 +3,7 @@ use super::connection_policy::{
     after_close, jitter, AfterClose, BrandSocketStopReason, ConnectionStatus, ReconnectSchedule,
 };
 use super::models::BrandSocketEventDeserialized;
+use super::session_end::{SessionEndInfo, SessionEndReason};
 use super::socket_io::{self, Packet, SocketPacket};
 use super::transport::{self, BrandSocketStream};
 use crate::models::AccountType;
@@ -151,8 +152,38 @@ struct SessionEnd {
     /// The snapshot arrived up to `SyncEnd`.
     synced: bool,
     stop_requested: bool,
+    /// What closed it, for metrics; every close path sets it.
+    reason: Option<SessionEndReason>,
     /// What closed it, for the log.
     cause: String,
+    /// From the accepted `connected` status to the close.
+    accepted_for: Option<Duration>,
+}
+
+impl SessionEnd {
+    fn closed(reason: SessionEndReason, cause: String) -> Self {
+        Self {
+            reason: Some(reason),
+            cause,
+            stop_requested: reason == SessionEndReason::StopRequested,
+            ..Default::default()
+        }
+    }
+
+    fn close(&mut self, reason: SessionEndReason, cause: String) {
+        self.reason = Some(reason);
+        self.cause = cause;
+        self.stop_requested = reason == SessionEndReason::StopRequested;
+    }
+
+    fn info(&self) -> SessionEndInfo {
+        SessionEndInfo {
+            reason: self.reason.unwrap_or(SessionEndReason::Unknown),
+            synced: self.synced,
+            accepted_for: self.accepted_for,
+            last_status_code: self.last_status.as_ref().map(|status| status.code.clone()),
+        }
+    }
 }
 
 impl ConnectionLoop {
@@ -168,6 +199,7 @@ impl ConnectionLoop {
             schedule.on_handshake(Instant::now());
 
             let end = self.connect_and_run(session).await;
+            let _ = self.dispatch.send(Dispatch::SessionEnded(end.info()));
 
             if end.stop_requested {
                 break;
@@ -224,12 +256,7 @@ impl ConnectionLoop {
 
         let address = match transport::socket_address(&server_url, &account_type) {
             Ok(address) => address,
-            Err(err) => {
-                return SessionEnd {
-                    cause: err,
-                    ..Default::default()
-                }
-            }
+            Err(err) => return SessionEnd::closed(SessionEndReason::ConnectFailed, err),
         };
 
         let api_key = self.config.get_api_key().await;
@@ -239,17 +266,14 @@ impl ConnectionLoop {
         let stream = tokio::select! {
             result = transport::connect(&address, &api_key, &user_agent) => result,
             _ = wait_for_stop(&mut self.stop) => {
-                return SessionEnd { stop_requested: true, cause: "stop requested".to_string(), ..Default::default() };
+                return SessionEnd::closed(SessionEndReason::StopRequested, "stop requested".to_string());
             }
         };
 
         match stream {
             Ok(BrandSocketStream::Tls(ws)) => self.run_session(ws, session, sync_timeout).await,
             Ok(BrandSocketStream::Plain(ws)) => self.run_session(ws, session, sync_timeout).await,
-            Err(err) => SessionEnd {
-                cause: err,
-                ..Default::default()
-            },
+            Err(err) => SessionEnd::closed(SessionEndReason::ConnectFailed, err),
         }
     }
 
@@ -271,12 +295,18 @@ impl ConnectionLoop {
 
         loop {
             if !accepted && started.elapsed() > HANDSHAKE_TIMEOUT {
-                end.cause = format!("no `connected` within {HANDSHAKE_TIMEOUT:?}");
+                end.close(
+                    SessionEndReason::HandshakeTimeout,
+                    format!("no `connected` within {HANDSHAKE_TIMEOUT:?}"),
+                );
                 break;
             }
 
             if accepted && !end.synced && accepted_at.elapsed() > sync_timeout {
-                end.cause = format!("no SyncEnd within {sync_timeout:?}");
+                end.close(
+                    SessionEndReason::SyncTimeout,
+                    format!("no SyncEnd within {sync_timeout:?}"),
+                );
                 break;
             }
 
@@ -285,23 +315,36 @@ impl ConnectionLoop {
                 _ = wait_for_stop(&mut self.stop) => {
                     let _ = ws.send(Message::text(socket_io::disconnect_namespace())).await;
                     let _ = ws.close(None).await;
-                    end.stop_requested = true;
-                    end.cause = "stop requested".to_string();
+                    end.close(SessionEndReason::StopRequested, "stop requested".to_string());
                     break;
                 }
             };
 
             let message = match next {
+                Err(_) if !accepted => {
+                    // Silent before `connected`: the handshake did not complete.
+                    end.close(
+                        SessionEndReason::HandshakeTimeout,
+                        format!("no frame for {silence_timeout:?} before `connected`"),
+                    );
+                    break;
+                }
                 Err(_) => {
-                    end.cause = format!("no frame for {silence_timeout:?}");
+                    end.close(
+                        SessionEndReason::Silence,
+                        format!("no frame for {silence_timeout:?}"),
+                    );
                     break;
                 }
                 Ok(None) => {
-                    end.cause = "stream ended".to_string();
+                    end.close(SessionEndReason::StreamEnded, "stream ended".to_string());
                     break;
                 }
                 Ok(Some(Err(err))) => {
-                    end.cause = format!("WebSocket error: {err}");
+                    end.close(
+                        SessionEndReason::WebSocketError,
+                        format!("WebSocket error: {err}"),
+                    );
                     break;
                 }
                 Ok(Some(Ok(message))) => message,
@@ -315,7 +358,10 @@ impl ConnectionLoop {
                     continue;
                 }
                 Message::Close(frame) => {
-                    end.cause = format!("WebSocket close {frame:?}");
+                    end.close(
+                        SessionEndReason::WebSocketClosed,
+                        format!("WebSocket close {frame:?}"),
+                    );
                     break;
                 }
                 Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => continue,
@@ -337,36 +383,57 @@ impl ConnectionLoop {
                 Packet::Open(open) => {
                     silence_timeout = open.silence_timeout();
                     if let Err(err) = ws.send(Message::text(socket_io::connect_namespace())).await {
-                        end.cause = format!("Failed to join namespace: {err}");
+                        end.close(
+                            SessionEndReason::SendFailed,
+                            format!("Failed to join namespace: {err}"),
+                        );
                         break;
                     }
                 }
                 Packet::Ping => {
                     if let Err(err) = ws.send(Message::text(socket_io::pong())).await {
-                        end.cause = format!("Failed to send pong: {err}");
+                        end.close(
+                            SessionEndReason::SendFailed,
+                            format!("Failed to send pong: {err}"),
+                        );
                         break;
                     }
                 }
                 Packet::Close => {
-                    end.cause = "Engine.IO close".to_string();
+                    end.close(
+                        SessionEndReason::EngineIoClosed,
+                        "Engine.IO close".to_string(),
+                    );
                     break;
                 }
                 Packet::Message(SocketPacket::Disconnect) => {
-                    end.cause = "namespace closed by the server".to_string();
+                    end.close(
+                        SessionEndReason::NamespaceClosed,
+                        "namespace closed by the server".to_string(),
+                    );
                     break;
                 }
                 Packet::Message(SocketPacket::ConnectError(body)) => {
-                    end.cause = format!("namespace refused: {body}");
+                    end.close(
+                        SessionEndReason::NamespaceRefused,
+                        format!("namespace refused: {body}"),
+                    );
                     break;
                 }
                 Packet::Message(SocketPacket::Event { name, payload }) => match name.as_str() {
                     "stream" => {
                         self.inner.touch_last_event();
                         let event = BrandSocketEventDeserialized::deserialize(&payload);
-                        if is_sync_end(&event) {
-                            end.synced = true;
-                        }
+                        let first_sync_end = is_sync_end(&event) && !end.synced;
                         let _ = self.dispatch.send(Dispatch::Stream { session, event });
+                        if first_sync_end {
+                            end.synced = true;
+                            // Queued after the SyncEnd event, so the handler sees them in order.
+                            let _ = self.dispatch.send(Dispatch::SyncEnded {
+                                session,
+                                after_accepted: accepted_at.elapsed(),
+                            });
+                        }
                     }
                     "connection" => match serde_json::from_str::<ConnectionStatus>(&payload) {
                         Ok(status) => {
@@ -397,6 +464,7 @@ impl ConnectionLoop {
         }
 
         if accepted {
+            end.accepted_for = Some(accepted_at.elapsed());
             self.inner.set_connected(false);
             let _ = self.dispatch.send(Dispatch::Disconnected);
         }

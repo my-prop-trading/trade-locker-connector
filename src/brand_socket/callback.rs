@@ -1,5 +1,6 @@
 use super::connection_policy::{BrandSocketStopReason, ConnectionStatus};
 use super::models::*;
+use super::session_end::SessionEndInfo;
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 use rust_extensions::Logger;
 use std::sync::atomic::Ordering::Relaxed;
@@ -20,6 +21,12 @@ pub trait BrandSocketApiEventHandler {
     /// Every status of the Socket.IO `connection` event: handshake result, `shutdown`,
     /// `disconnected`, errors.
     async fn on_connection_status(&self, _status: &ConnectionStatus) {}
+    /// The current connection's snapshot arrived up to `SyncEnd`, `after_accepted` the server
+    /// accepted it. Called once per connection, after `on_event` for `SyncEnd`.
+    async fn on_sync_ended(&self, _after_accepted: Duration) {}
+    /// A connection attempt or session ended, whatever the cause, including attempts the server
+    /// never accepted and stops requested by us. Called after `on_disconnected`.
+    async fn on_session_ended(&self, _end: &SessionEndInfo) {}
 }
 
 /// Work for the handler, delivered in the order the socket produced it.
@@ -30,7 +37,12 @@ pub(crate) enum Dispatch {
         session: u64,
         event: BrandSocketEventDeserialized,
     },
+    SyncEnded {
+        session: u64,
+        after_accepted: Duration,
+    },
     Disconnected,
+    SessionEnded(SessionEndInfo),
 }
 
 pub struct BrandSocketApiInner {
@@ -141,7 +153,16 @@ impl BrandSocketApiInner {
                 }
                 Dispatch::Status(status) => self.handler.on_connection_status(&status).await,
                 Dispatch::Stream { session, event } => self.on_stream(session, event).await,
+                Dispatch::SyncEnded {
+                    session,
+                    after_accepted,
+                } => {
+                    if self.is_current(session) {
+                        self.handler.on_sync_ended(after_accepted).await;
+                    }
+                }
                 Dispatch::Disconnected => self.handler.on_disconnected().await,
+                Dispatch::SessionEnded(end) => self.handler.on_session_ended(&end).await,
             }
         }
     }
